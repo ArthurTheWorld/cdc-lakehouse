@@ -14,13 +14,18 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
       - name: Sintaxe Python
         run: python -m compileall -q generator spark tests
 
-      - name: Instalar pytest
-        run: pip install pytest
+      - name: Instalar dependências de teste
+        run: pip install -r requirements-dev.txt
 
       - name: Rodar testes
         run: pytest -q

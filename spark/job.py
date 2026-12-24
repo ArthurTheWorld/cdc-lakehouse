@@ -1,42 +1,32 @@
-"""Consumo CDC -> Delta Lake com MERGE idempotente + OpenLineage.
+"""Consumo CDC -> Delta Lake com MERGE idempotente.
 
-Extensões adicionadas para o Projeto B (Confiabilidade de Dados):
-- Emissão de eventos OpenLineage a cada batch (START/COMPLETE).
-- Dataset de entrada (Kafka topic) e de saída (Delta table) são registrados.
-- Permite rastrear lineage completa e alimentar painel de SLOs/healthcheck.
+O problema que este job resolve
+-------------------------------
+O Kafka entrega o evento, mas o lake precisa refletir o *estado atual* da
+tabela: um pedido que mudou 10 vezes é uma linha no lake, não 10. E se o
+job reiniciar e reprocessar o mesmo lote, o resultado tem que ser o mesmo.
+
+Solução: cada micro-lote é aplicado com um `MERGE` por chave primária.
+- op 'c'/'u'/'r' -> upsert
+- op 'd'         -> delete
+Como o merge é por chave, reprocessar é inofensivo: o estado final converge.
+
+Evolução de schema
+------------------
+`spark.databricks.delta.schema.autoMerge.enabled=true` faz o merge aceitar
+colunas novas que apareceram na origem. É o teste que prova que adicionar
+uma coluna no Postgres não derruba o pipeline.
 """
 
 from __future__ import annotations
 
 import os
-import time
 
 from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.window import Window
 
 from merge_sql import montar_merge
-from openlineage.client import set_local_emitter
-from openlineage.client.emitters import LocalEmitter
 
-# --- OpenLineage setup ----------------------------------------------------
-# Para desenvolvimento/local usa emitter local; em produção troque pelo backend
-# (ex.: Marquez, OpenLineage HTTP). Veja o README do projeto para mais detalhes.
-set_local_emitter(LocalEmitter(namespace="cdc-lakehouse"))
-
-# Helper para criar dataset OpenLineage
-def _make_dataset(nome: str, fields: list, descriptions: dict = None):
-    """Constrói um objeto OpenLineage Spark Dataset (simplificado)."""
-    # O openlineage-spark espera tipos especiais; aqui criamos um dict que será
-    # serializado pelo emitter. Apenas o nome e os campos são informados.
-    return {
-        "name": nome,
-        "fields": [{"name": f, "type": "string"} for f in fields],
-    } if descriptions is None else {
-        "name": nome,
-        "fields": [{"name": f, "type": "string", "description": descriptions.get(f, "")} for f in fields],
-    }
-
-# --- Configurações ambientais ---------------------------------------------
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "kafka:29092")
 TOPICO = os.getenv("TOPICO", "loja.loja.pedidos")
 DELTA_PATH = os.getenv("DELTA_PATH", "/data/delta/pedidos")
@@ -57,118 +47,63 @@ def criar_spark() -> SparkSession:
     )
 
 
-def _emit_start(spark, job_name: str = "spark_job") -> None:
-    """Emite evento START no início do job."""
-    run_id = spark.sparkContext.applicationId
-    emitter = LocalEmitter(namespace="cdc-lakehouse")
-    dataset = _make_dataset(
-        nome=job_name,
-        fields=["runId", "namespace", "job"],
-    )
-    emitter.emit("START", {"node": job_name, "runId": run_id, "timestamp": time.time()})
-    # Opcional: imprimir no log para confirmação
-    print(f"[openlineage] START event emitted for {job_name}")
-
-
-def _emit_complete(spark, job_name: str = "spark_job") -> None:
-    """Emite evento COMPLETE ao final do batch (chamado dentro de foreachBatch)."""
-    run_id = spark.sparkContext.applicationId
-    emitter = LocalEmitter(namespace="cdc-lakehouse")
-    # Dataset de saída (Delta) - usamos o nome da tabela alvo
-    output_dataset = _make_dataset(
-        nome=f"delta.{os.path.basename(DELTA_PATH).replace('/', '_')}",
-        fields=[
-            "pedido_id",
-            "cliente_id",
-            "preco",
-            "status",
-            "ingested_at",
-            "_ingerido_em",
-        ],
-        descriptions={
-            "pedido_id": "Chave primária do pedido",
-            "cliente_id": "ID do cliente",
-            "preco": "Preço unitário do produto",
-            "status": "Status do pedido (pending/processing/completed)",
-            "ingested_at": "Timestamp de ingestão no source",
-            "_ingerido_em": "Timestamp de inserção no lake",
-        },
-    )
-    emitter.emit("COMPLETE", {"node": job_name, "runId": run_id, "timestamp": time.time(), "dataset": output_dataset})
-    print(f"[openlineage] COMPLETE event emitted for {job_name}")
-
-
 def aplicar_lote(lote, batch_id: int) -> None:
     """Recebe o batch (DataFrame com a coluna `raw`) e aplica no Delta.
 
-    Agora também emite eventos OpenLineage START/COMPLETE.
     Assinatura obrigatória do `foreachBatch`: (DataFrame, batch_id).
     """
     spark = lote.sparkSession
 
-    # --- Emissão START (apenas uma vez por job, na primeira chamada) ---
-    # Usamos um flag de sessão para não emitir a cada batch se não desejar.
-    if not spark.sessionState.getConf("openlineage.start.emitted"):
-        _emit_start(spark)
-        spark.sessionState.conf.set("openlineage.start.emitted", "true")
+    # Primeiro escolhe o último evento de cada pedido, seja qual for a operação,
+    # e só depois decide entre gravar e apagar. Tratar upserts e deletes em
+    # separado deixaria duas linhas para o pedido alterado e apagado no mesmo lote.
+    def campo(caminho: str):
+        return F.get_json_object("raw", caminho)
 
-    brutos = [linha["raw"] for linha in lote.select("raw").collect() if linha["raw"]]
-    if not brutos:
-        return
-
-    eventos = spark.read.json(spark.sparkContext.parallelize(brutos))
-
-    # Instrumentação: timestamps de evento e de ingestão
-    agora = F.current_timestamp()
-    evento_em = F.to_timestamp(F.col("source.ts_ms") / 1000)
-
-    # Uma linha por pedido por lote: o último evento (maior LSN) vence.
-    janela = F.row_number().over(
-        Window.partitionBy("pedido_id").orderBy(F.col("_lsn").desc())
+    eventos = lote.where(F.col("raw").isNotNull()).select(
+        campo("$.op").alias("_op"),
+        campo("$.source.lsn").cast("long").alias("_lsn"),
+        F.to_timestamp(campo("$.source.ts_ms").cast("long") / 1000).alias("_evento_em"),
+        # Delete só traz `before`; insert e snapshot, só `after`.
+        F.coalesce(campo("$.after"), campo("$.before")).alias("_linha"),
     )
-
-    colunas_tecnicas = [
-        F.col("op").alias("_op"),
-        F.col("source.lsn").alias("_lsn"),
-        evento_em.alias("_evento_em"),
-        agora.alias("_ingerido_em"),
-    ]
-
-    upserts = (
-        eventos.where(F.col("op").isin("c", "u", "r"))
-        .select("after.*", *colunas_tecnicas)
-        .withColumn("_rn", janela)
+    ultimo_primeiro = Window.partitionBy(
+        F.get_json_object("_linha", "$.pedido_id")
+    ).orderBy(F.col("_lsn").desc())
+    finais = (
+        eventos.where(F.col("_op").isin("c", "u", "r", "d"))
+        .withColumn("_rn", F.row_number().over(ultimo_primeiro))
         .where(F.col("_rn") == 1)
-        .drop("_rn")
+        .cache()
     )
 
-    deletes = (
-        eventos.where(F.col("op") == "d")
-        .select("before.*", *colunas_tecnicas)
-        .withColumn("_rn", janela)
-        .where(F.col("_rn") == 1)
-        .drop("_rn")
-    )
+    try:
+        if finais.isEmpty():
+            return
 
-    staged = upserts.unionByName(deletes, allowMissingColumns=True)
-    staged.createOrReplaceTempView("staged")
-
-    if not os.path.exists(f"{DELTA_PATH}/_delta_log"):
-        # Primeira carga: cria a tabela já com o schema do primeiro lote.
-        print(f"[batch] criando tabela Delta em {DELTA_PATH}")
-        staged.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(
-            DELTA_PATH
+        # O schema vem do próprio lote: é o que deixa uma coluna nova chegar ao Delta.
+        schema = spark.read.json(finais.select("_linha").rdd.map(lambda r: r[0])).schema
+        staged = finais.select(
+            F.from_json("_linha", schema).alias("linha"), "_op", "_lsn", "_evento_em"
+        ).select(
+            "linha.*",
+            "_op",
+            "_lsn",
+            "_evento_em",
+            F.current_timestamp().alias("_ingerido_em"),
         )
-        # Emite COMPLETE após criar a tabela
-        _emit_complete(spark, job_name="spark_job")
-        return
 
-    print(f"[batch] aplicando MERGE ({staged.count()} linhas)")
+        if not os.path.exists(f"{DELTA_PATH}/_delta_log"):
+            # Primeira carga: cria a tabela com o schema do lote, sem os apagados.
+            print(f"[batch {batch_id}] criando tabela Delta em {DELTA_PATH}")
+            staged.where(F.col("_op") != "d").write.format("delta").save(DELTA_PATH)
+            return
 
-    # --- Emissão COMPLETE após o merge ---
-    _emit_complete(spark, job_name="spark_job")
-
-    spark.sql(montar_merge(DELTA_PATH))
+        print(f"[batch {batch_id}] aplicando MERGE ({finais.count()} linhas)")
+        staged.createOrReplaceTempView("staged")
+        spark.sql(montar_merge(DELTA_PATH))
+    finally:
+        finais.unpersist()
 
 
 def main() -> None:
